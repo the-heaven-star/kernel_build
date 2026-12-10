@@ -21,7 +21,6 @@ VENDOR_UAPI_DIRS = (
     'techpack/graphics/include/uapi',
     'techpack/securemsm/include/uapi',
     'techpack/dsp/include/uapi',
-    'techpack/audio/include/uapi/audio',
     'techpack/dataipa/drivers/platform/msm/include/uapi',
 )
 
@@ -62,22 +61,6 @@ def mod_key(name):
     return Path(name).stem.replace('-', '_')
 
 
-def sanitize_vendor_header(text, unifdef_bin):
-    """Strip kernel-only annotations from a vendor UAPI header using scripts/unifdef."""
-    text = re.sub(r'([ \t(])(__user|__force|__iomem)[ \t]', r'\1', text)
-    text = re.sub(r'__attribute_const__([ \t]|$)', r'\1', text)
-    text = re.sub(r'^#include <linux/compiler\.h>\n?', '', text, flags=re.M)
-    text = re.sub(r'(^|[^a-zA-Z0-9])__packed([^a-zA-Z0-9_]|$)', r'\1__attribute__((packed))\2', text)
-    text = re.sub(r'(^|[ \t(])(inline|asm|volatile)([ \t(]|$)', r'\1__\2__\3', text)
-    text = re.sub(r'#(ifndef|define|endif[ \t]*/\*)[ \t]*_UAPI', r'#\1 ', text)
-    text = text.replace('__ASSEMBLY__', '__ASSEMBLER__')
-    proc = subprocess.run([str(unifdef_bin), '-U__KERNEL__', '-D__EXPORTED_HEADERS__'],
-                          input=text, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    if proc.returncode not in (0, 1):
-        raise RuntimeError(f'unifdef failed ({proc.returncode}): {proc.stderr.strip()}')
-    return proc.stdout
-
-
 class Builder:
     """Orchestrates Linux 7.3 kernel + vendor-6.18 build and prebuilt staging."""
 
@@ -103,6 +86,10 @@ class Builder:
         self.kbt = first_existing([
             self.ws / 'prebuilts/kernel-build-tools/linux-x86/bin',
             self.ws.parent / 'prebuilts/kernel-build-tools/linux-x86/bin',
+        ])
+        self.bionic = first_existing([
+            self.ws / 'tools/bionic',
+            self.ws.parent / 'bionic',
         ])
         self.android_tree = self._find_android_tree(args)
 
@@ -187,6 +174,10 @@ class Builder:
             HERE / 'include/linux', self.profile_dir,
         )
         for path in required_dirs:
+            if not path.exists():
+                raise RuntimeError(f'Missing required directory: {path}')
+        if not self.bionic or not (self.bionic / 'libc/kernel/tools/clean_header.py').is_file():
+            raise RuntimeError('Missing bionic kernel header tools under tools/bionic or bionic/')
             if not path.exists():
                 raise RuntimeError(f'Missing required source directory: {path}')
         if not (self.src / 'tools/gen-qcacld-config.py').is_file():
@@ -339,6 +330,56 @@ class Builder:
         (dest / 'modules.load.vendor').write_text(''.join(p.name + '\n' for p in vendor))
         shutil.copy2(self.profile_dir / 'modules.blocklist', dest / 'modules.blocklist')
 
+    def _bionic_clean_tree(self, src_dir, dst_dir, asm_arm64=False):
+        """Sanitize UAPI headers with bionic clean_header.py using clang-r596125 libclang."""
+        llvm_root = self.llvm.parent
+        py_site = llvm_root / 'lib/python3/site-packages'
+        libclang = next((p for p in (llvm_root / 'lib/libclang.so', llvm_root / 'musl/lib/libclang.so') if p.is_file()), None)
+        if not py_site.is_dir() or not libclang:
+            raise RuntimeError(f'Missing libclang/python bindings under {llvm_root}')
+
+        bionic_env = self.out / 'bionic-env'
+        bionic_link = bionic_env / 'bionic'
+        bionic_env.mkdir(parents=True, exist_ok=True)
+        if bionic_link.is_symlink() or bionic_link.exists():
+            bionic_link.unlink()
+        bionic_link.symlink_to(self.bionic)
+
+        clang_lib = bionic_env / 'prebuilts/clang/host/linux-x86/clang-stable/lib'
+        clang_lib.mkdir(parents=True, exist_ok=True)
+        clang_link = clang_lib / 'libclang.so'
+        if clang_link.is_symlink() or clang_link.exists():
+            clang_link.unlink()
+        clang_link.symlink_to(libclang)
+
+        if str(py_site) not in sys.path:
+            sys.path.insert(0, str(py_site))
+        tools_dir = str(self.bionic / 'libc/kernel/tools')
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+
+        from clang.cindex import Cursor, conf
+        os.environ['ANDROID_BUILD_TOP'] = str(bionic_env)
+        if not hasattr(Cursor, 'is_null'):
+            Cursor.is_null = lambda c: c == conf.lib.clang_getNullCursor()
+        from clean_header import cleanupFile, kernel_structs_to_remove
+        kernel_structs_to_remove['sched_param'] = None
+
+        prev_cwd = Path.cwd()
+        os.chdir(bionic_env)
+        try:
+            for hdr in sorted(src_dir.rglob('*.h')):
+                rel = hdr.relative_to(src_dir)
+                cleaner = ('asm-arm64/' + str(rel)[4:]) if (asm_arm64 and str(rel).startswith('asm/')) else str(rel)
+                cleaned = cleanupFile(str(dst_dir / rel), str(hdr), cleaner)
+                if cleaned is None:
+                    raise RuntimeError(f'clean_header failed on {hdr}')
+                target = dst_dir / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(cleaned)
+        finally:
+            os.chdir(prev_cwd)
+
     def stage_headers(self, dest):
         """Export mainline + vendor UAPI headers cleanly and pack kernel-uapi-headers.tar.gz."""
         hdr_out = self.out / 'headers-install'
@@ -348,21 +389,22 @@ class Builder:
 
         headers = dest / 'kernel-headers'
         shutil.copytree(hdr_out / 'include', headers)
-        unifdef_bin = self.kout / 'scripts/unifdef'
+        self._bionic_clean_tree(hdr_out / 'include', headers, asm_arm64=True)
+
+        audio_uapi = self.vendor / 'techpack/audio/include/uapi/audio'
+        if audio_uapi.is_dir():
+            shutil.copytree(audio_uapi, headers, dirs_exist_ok=True)
+            self._bionic_clean_tree(audio_uapi, headers, asm_arm64=False)
 
         for rel_dir in VENDOR_UAPI_DIRS:
             uapi_src = self.vendor / rel_dir
-            if not uapi_src.is_dir():
-                continue
-            for hdr in uapi_src.rglob('*.h'):
-                target = headers / hdr.relative_to(uapi_src)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(sanitize_vendor_header(hdr.read_text(), unifdef_bin))
+            if uapi_src.is_dir():
+                shutil.copytree(uapi_src, headers, dirs_exist_ok=True)
 
         rmnet = HERE / 'include/linux/rmnet_data.h'
         rmnet_dst = headers / 'linux/rmnet_data.h'
         rmnet_dst.parent.mkdir(parents=True, exist_ok=True)
-        rmnet_dst.write_text(sanitize_vendor_header(rmnet.read_text(), unifdef_bin))
+        shutil.copy2(rmnet, rmnet_dst)
 
         msm_audio = headers / 'linux/msm_audio.h'
         msm_audio_text = msm_audio.read_text()
@@ -387,10 +429,6 @@ class Builder:
         (headers / 'Kbuild').write_text(
             '# SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note\n'
             'header-y += display/\n'
-        )
-        (headers / 'display/Kbuild').write_text(
-            '# SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note\n'
-            'header-y += media/\nheader-y += drm/\nheader-y += hdcp/\n'
         )
         cfg_dir = headers / 'arch/arm64/configs'
         cfg_dir.mkdir(parents=True, exist_ok=True)
