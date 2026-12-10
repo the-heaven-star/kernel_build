@@ -14,7 +14,6 @@ minidump.ko
 qcom_ipc_logging.ko
 irq-qcom-mpm.ko
 qcom-mpm.ko
-msm_show_resume_irq.ko
 msm_qmp.ko
 qcom-ipcc.ko
 smp2p.ko
@@ -23,6 +22,7 @@ qrtr.ko
 qcom_glink.ko
 qrtr-smd.ko
 qcom-cpufreq-hw.ko
+socinfo.ko
 sched-walt.ko
 qcom_glink_smem.ko
 rproc_qcom_common.ko
@@ -53,16 +53,13 @@ rpm-smd-regulator.ko
 qcom-i2c-pmic.ko
 qcom-spmi-pmic.ko
 pinctrl-spmi-gpio.ko
-pinctrl-spmi-mpp.ko
 slimbus.ko
 qcom_rpmh.ko
-rpmhpd.ko
 qcom_iommu_util.ko
 iommu-logger.ko
 arm_smmu.ko
 gic_intr_routing.ko
 mem_buf.ko
-socinfo.ko
 qcom_wdt_core.ko
 qcom_soc_wdt.ko
 dcc_v2.ko
@@ -88,7 +85,6 @@ qcom-reboot-reason.ko
 qcom-dload-mode.ko
 qcom_llcc_pmu.ko
 qcom-pmu-lib.ko
-sdhci-msm-scaling.ko
 cqhci.ko
 sdhci-msm.ko
 gcc-holi.ko
